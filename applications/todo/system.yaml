@@ -55,6 +55,7 @@ components:
         memory: 512Mi
     instances:
       dev: {}
+      staging: {}
   todo-web:
     repo: ika100/todo-web
     type: website
@@ -87,6 +88,7 @@ components:
       host: todo-web
     instances:
       dev: {}
+      staging: {}
 apis:
   todo-api-rest:
     type: openapi
