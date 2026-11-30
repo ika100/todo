@@ -56,6 +56,7 @@ components:
     instances:
       dev: {}
       staging: {}
+      prod: {}
   todo-web:
     repo: ika100/todo-web
     type: website
@@ -89,6 +90,7 @@ components:
     instances:
       dev: {}
       staging: {}
+      prod: {}
 apis:
   todo-api-rest:
     type: openapi
