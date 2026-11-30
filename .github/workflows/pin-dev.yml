@@ -6,6 +6,8 @@ name: pin-dev
 # another) and merges the PR only when every check passed. That needs no branch protection or auto-merge, which
 # private repos on GitHub Free do not have. A red CI leaves the PR open, comments the failed run, and dev keeps the
 # old image. Where branch protection does require checks, the merge falls back to auto-merge after a CI run on the PR.
+# Spec 144: a build that a system ship pins in its one dev PR (compose/<spec>) has a marker branch
+# ship/<spec>/<service>-<sha7>; that build gets no PR here. Every other build is pinned as above.
 run-name: pin-dev ${{ github.event.client_payload.service }} ${{ github.event.client_payload.tag }}   # spec 077: ship deploy finds this run by name
 on:
   repository_dispatch:
@@ -14,7 +16,7 @@ on:
 permissions:
   contents: write        # push the pin branch, merge the PR
   pull-requests: write   # open, close superseded, comment, merge
-  actions: write         # dispatch ci.yml on the pin branch (protected-branch fallback)
+  actions: write         # dispatch ci.yml on the pin branch and approve its held PR runs (protected-branch fallback, #368)
 
 concurrency:
   group: pin-dev-${{ github.event.client_payload.service }}
@@ -28,7 +30,7 @@ jobs:
       pr: ${{ steps.pin.outputs.pr }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
 
       - name: Pin dev and open the PR
         id: pin
@@ -40,10 +42,15 @@ jobs:
           set -euo pipefail
           [[ "$SERVICE" =~ ^[a-z0-9][a-z0-9-]*$ ]] || { echo "::error::invalid service '$SERVICE'"; exit 1; }
           [[ "$TAG" =~ ^sha-([0-9a-f]{40}|[0-9a-f]{7})$ ]] || { echo "::error::invalid tag '$TAG' (expected sha-<40 hex>)"; exit 1; }
+          sha="${TAG#sha-}"
+          if git ls-remote --heads origin | grep -q "refs/heads/ship/[^/]*/$SERVICE-${sha::7}$"; then   # spec 144
+            echo "::notice::$SERVICE:$TAG is pinned by the system ship in its dev PR (marker ship/*/$SERVICE-${sha::7}): no pin PR of its own"
+            exit 0
+          fi
           uv run scripts/pin.py dev "$SERVICE" "$TAG"
           uv run scripts/render.py --check
           if git diff --quiet; then echo "::notice::dev already runs $SERVICE:$TAG"; exit 0; fi
-          sha="${TAG#sha-}"; branch="pin/dev-$SERVICE-${sha::7}"   # the branch keeps the short sha
+          branch="pin/dev-$SERVICE-${sha::7}"   # the branch keeps the short sha
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git checkout -b "$branch"
@@ -95,3 +102,33 @@ jobs:
           gh workflow run ci.yml --ref "$BRANCH"
           gh pr merge "$PR" --auto --squash --delete-branch
           echo "::notice::branch protection requires PR checks: auto-merge is on for $PR"
+          # Public repos (#368): GitHub holds the runs of a PR that github-actions[bot] opened until someone approves them,
+          # so auto-merge would wait forever. Approve only this pin branch's pull_request runs at the commit this workflow pushed.
+          if [ "$(gh api "repos/$GH_REPO" --jq .private)" = "false" ]; then
+            sha=$(gh pr view "$PR" --json headRefOid --jq .headRefOid)
+            runs() { gh api "repos/$GH_REPO/actions/runs?event=pull_request&head_sha=$sha" --jq ".workflow_runs[] | select(.head_branch == \"$BRANCH\") | $1"; }
+            # Approve every held run as it appears (GitHub creates the runs of one PR seconds apart), until the PR's `ci` run
+            # exists and runs; a `ci` run that failed at startup without a job blocks the merge forever (journey 2026-11-05).
+            ci_ok() {
+              id=$(runs 'select(.name == "ci" and .conclusion != "action_required") | .id' | head -1)
+              [ -n "$id" ] && [ "$(gh api "repos/$GH_REPO/actions/runs/$id/jobs" --jq .total_count)" != "0" ]
+            }
+            approve_held() {
+              for _ in $(seq 1 12); do
+                for id in $(runs 'select(.conclusion == "action_required") | .id'); do
+                  if gh api -X POST "repos/$GH_REPO/actions/runs/$id/approve" >/dev/null; then echo "approved held run $id of $PR"
+                  else echo "::warning::could not approve run $id: approve it on $PR (Checks tab) so auto-merge can finish"; fi
+                done
+                ci_ok && return 0
+                sleep 10
+              done
+              return 1
+            }
+            if ! approve_held; then
+              # No `ci` run of the PR, or one that never started: close and reopen the PR so GitHub runs its checks again.
+              echo "::notice::the ci run of $PR is missing or never started: reopening $PR to run its checks again"
+              gh pr close "$PR" && gh pr reopen "$PR"
+              gh pr merge "$PR" --auto --squash --delete-branch
+              approve_held || echo "::warning::the ci run of $PR still did not run: close and reopen $PR by hand so auto-merge can finish"
+            fi
+          fi

@@ -14,7 +14,7 @@ on:
 permissions:
   contents: write        # push the pin branch, merge the PR
   pull-requests: write   # open, close superseded, comment, merge
-  actions: write         # dispatch ci.yml on the pin branch (protected-branch fallback)
+  actions: write         # dispatch ci.yml on the pin branch and approve its held PR runs (protected-branch fallback, #368)
 
 concurrency:
   group: pin-staging-${{ github.event.client_payload.service }}
@@ -29,7 +29,7 @@ jobs:
       previous: ${{ steps.pin.outputs.previous }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
 
       - name: Pin staging and open the PR
         id: pin
@@ -112,3 +112,33 @@ jobs:
           gh workflow run ci.yml --ref "$BRANCH"
           gh pr merge "$PR" --auto --squash --delete-branch
           echo "::notice::branch protection requires PR checks: auto-merge is on for $PR"
+          # Public repos (#368): GitHub holds the runs of a PR that github-actions[bot] opened until someone approves them,
+          # so auto-merge would wait forever. Approve only this pin branch's pull_request runs at the commit this workflow pushed.
+          if [ "$(gh api "repos/$GH_REPO" --jq .private)" = "false" ]; then
+            sha=$(gh pr view "$PR" --json headRefOid --jq .headRefOid)
+            runs() { gh api "repos/$GH_REPO/actions/runs?event=pull_request&head_sha=$sha" --jq ".workflow_runs[] | select(.head_branch == \"$BRANCH\") | $1"; }
+            # Approve every held run as it appears (GitHub creates the runs of one PR seconds apart), until the PR's `ci` run
+            # exists and runs; a `ci` run that failed at startup without a job blocks the merge forever (journey 2026-11-05).
+            ci_ok() {
+              id=$(runs 'select(.name == "ci" and .conclusion != "action_required") | .id' | head -1)
+              [ -n "$id" ] && [ "$(gh api "repos/$GH_REPO/actions/runs/$id/jobs" --jq .total_count)" != "0" ]
+            }
+            approve_held() {
+              for _ in $(seq 1 12); do
+                for id in $(runs 'select(.conclusion == "action_required") | .id'); do
+                  if gh api -X POST "repos/$GH_REPO/actions/runs/$id/approve" >/dev/null; then echo "approved held run $id of $PR"
+                  else echo "::warning::could not approve run $id: approve it on $PR (Checks tab) so auto-merge can finish"; fi
+                done
+                ci_ok && return 0
+                sleep 10
+              done
+              return 1
+            }
+            if ! approve_held; then
+              # No `ci` run of the PR, or one that never started: close and reopen the PR so GitHub runs its checks again.
+              echo "::notice::the ci run of $PR is missing or never started: reopening $PR to run its checks again"
+              gh pr close "$PR" && gh pr reopen "$PR"
+              gh pr merge "$PR" --auto --squash --delete-branch
+              approve_held || echo "::warning::the ci run of $PR still did not run: close and reopen $PR by hand so auto-merge can finish"
+            fi
+          fi

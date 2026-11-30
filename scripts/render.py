@@ -15,11 +15,18 @@ The GitOps repo owns every manifest. applications/<system>/system.yaml is the on
                                                                Kyverno and LGTM (operators/apps/lgtm.yaml, operators/lgtm/); never for operators: owner
   applications/<system>/addons/<env>/<db>/restore-state.yaml  written by `cplat resource restore`/`upgrade`: clusters and archives (server, major)
   bootstrap/<system>-root.yaml                                 root Argo Application (app-of-apps), applied once by a human
+  applications/<system>/applicationset-<env>.yaml              split form only (spec 201): that environment's ApplicationSets, each with
+                                                               preserveResourcesOnDeletion
+  bootstrap/environments/<system>-<env>.yaml                   split form only: one root Application per environment, which a cluster repo selects
 
 A component only runs in the environments that are keys of its `instances` (none = dev), so a new component never reaches
 staging/prod before `/instance:promote` adds the key. Image pins (`newTag`) live in the overlays and are preserved on re-render:
 versions never appear in system.yaml. A directory that still has app.yaml or services.yaml is not rendered: run
 `cplat platform update --migrate`.
+
+environments.<env>.cluster (spec 201) names the cluster that runs the environment: a lowercase DNS label of at most 40 characters,
+set on all three environments or on none. Once set (split form) each root carries the resources finalizer, so removing it stops
+management and deletes nothing, and cluster_server must be https://kubernetes.default.svc. Without it nothing changes.
 
 system.yaml (every value explicit and reviewable; the model is described in docs/DOMAIN-MODEL.md):
   system: todo                       # required; equals the directory name
@@ -56,7 +63,7 @@ system.yaml (every value explicit and reviewable; the model is described in docs
   components:
     todo-api:
       type: service                  # service | website | library, required with lang
-      lang: python                   # python | java | go | typescript (website) | unknown (migrated 4.x entries)
+      lang: python                   # python | java | go | typescript | csharp (service, website or library) | unknown (migrated 4.x entries)
       repo: org/todo-api             # where the image is built
       image: ghcr.io/org/todo-api    # no tag: the tag is pinned in the overlay (dev: latest)
       port: 8080
@@ -167,9 +174,10 @@ MANAGED_FILES = {"deployment.yaml", "service.yaml", "httproute.yaml", "kustomiza
                  "hpa.yaml", "scaledobject.yaml", "triggerauthentication.yaml"}
 MANAGED_PREFIXES = ("externalsecret-", "credentials-")
 TOP_KEYS = ["system", "owner", "environments", "components", "apis", "resources", "gateway", "secretStore", "registries", "autonomy"]
-ENV_KEYS = ["host", "url", "policy", "promote", "observability", "operators", "backup", "autonomy"]
+ENV_KEYS = ["host", "url", "policy", "promote", "observability", "operators", "backup", "autonomy", "cluster"]
 # Valid type/lang pairs (the languages of shapes.yml); service/unknown is what the migration writes for a 4.x entry without a known shape.
-VALID_PAIRS = [("service", "python"), ("service", "java"), ("service", "go"), ("website", "typescript"), ("library", "python"),
+VALID_PAIRS = [("service", "python"), ("service", "java"), ("service", "go"), ("service", "typescript"), ("service", "csharp"),
+               ("website", "typescript"), ("library", "python"), ("library", "typescript"), ("library", "csharp"), ("library", "java"),
                ("service", "unknown")]
 PAIR_TEXT = ", ".join(f"{t}/{lang}" for t, lang in VALID_PAIRS if lang != "unknown")
 COMMON_KEYS = ["type", "lang", "repo"]
@@ -262,7 +270,7 @@ NATS_IMAGES = {           # no bare minor, no latest
     "2.15": "nats:2.15.2-alpine@sha256:823e7f1d6d8ffe3b30dbd73d4a06bbb939acf94929f7fdf224404da7a05bafb5",
 }
 VELERO_AWS_PLUGIN_IMAGE = "velero/velero-plugin-for-aws:v1.14.4@sha256:c85a7fa803569e3128c33e4f5766f84ab156c8d171c9f1dd2715581d45ce98fa"   # matches the Velero chart's appVersion line (1.14 <-> 1.18)
-CREDENTIALS_IMAGE = "python:3.13.18-alpine3.24@sha256:7984cf56ceaddebe4fefeb75d64000b9f45d8b77b11a09b24524da6cdc3af0c8"   # runs the credentials Job (spec 128): stdlib python only
+CREDENTIALS_IMAGE = "python:3.13.18-alpine3.24@sha256:7984cf56ceaddebe4fefeb75d64000b9f45d8b77b11a09b24524da6cdc3af0c8"   # runs the credentials Job (spec 128) and the log tailer (spec 182): stdlib python only
 SEAWEEDFS_IMAGE = "chrislusf/seaweedfs:4.51@sha256:f7a49e3f3972ebed5be2ed4befa4a0c68eb7bdddba6e692d42729ceb545134b8"     # every in-cluster bucket runs its own SeaweedFS of this image
 COLLECTOR_IMAGE = "otel/opentelemetry-collector-contrib:0.162.0@sha256:39923a8e431bd1f57be82411999d389fcfe40857492e4365456d97a4c1f74be6"
 LGTM_IMAGE = "grafana/otel-lgtm:0.35.0@sha256:2de1094c593c671cbfca878a28ffcd7e46ff5e32f2ce966c0cf33003f6cf4266"
@@ -427,6 +435,8 @@ OPERATORS = {
     # Spec 117: the Barman Cloud plugin (and its hard requirement cert-manager) for database backups, Velero for environment backups.
     "plugin-barman-cloud": {"repo_url": "https://cloudnative-pg.github.io/charts", "chart": "plugin-barman-cloud", "chart_version": "0.8.1",
                             "operator_version": "0.15.1", "namespace": "cnpg-system", "release": "barman-cloud",
+                            # #885: the chart's fixed Service (values service.name/port; its TLS certificate is issued for that name)
+                            "service": "barman-cloud", "service_port": 9090,
                             "crd": "objectstores.barmancloud.cnpg.io", "crds": _CRDS_PLUGIN_BARMAN_CLOUD, "retry": True},
     "cert-manager": {"repo_url": "https://charts.jetstack.io", "chart": "cert-manager", "chart_version": "v1.21.3",
                      "operator_version": "1.21.3", "namespace": "cert-manager", "release": "cert-manager",
@@ -480,8 +490,8 @@ HHMM = re.compile(r"^([01][0-9]|2[0-3]):[0-5][0-9]$")
 POLICY_API = "policies.kyverno.io/v1"
 POLICY_MODES = {"Audit": "Audit", "Enforce": "Deny"}     # mode -> Kyverno validationActions
 LGTM_ENDPOINT = "http://lgtm.observability.svc:4318"    # the shared all-in-one UI stack `cluster-up` installs for `ui: lgtm`
-ADDON_FILES = {"cluster.yaml", "kustomization.yaml", "objectstore.yaml", "scheduledbackup.yaml"}
-DATABASE_FILES = {"cluster.yaml", "objectstore.yaml", "scheduledbackup.yaml"}
+ADDON_FILES = {"bucket-wait-job.yaml", "cluster.yaml", "kustomization.yaml", "objectstore.yaml", "plugin-wait-job.yaml", "scheduledbackup.yaml"}
+DATABASE_FILES = {"bucket-wait-job.yaml", "cluster.yaml", "objectstore.yaml", "plugin-wait-job.yaml", "scheduledbackup.yaml"}     # bucket-wait-job.yaml: #507, plugin-wait-job.yaml: #864
 DATABASE_GENERATION = re.compile(r"^cluster-g[1-9][0-9]*\.yaml$")
 ESO_API = "external-secrets.io/v1"
 GEN_API = "generators.external-secrets.io/v1alpha1"
@@ -760,7 +770,7 @@ def validate_environments(doc: dict) -> tuple[dict, dict]:
     if names != ENVS:
         fail(f"environments must be dev, staging, prod in this order (the promotion order), got {', '.join(map(str, names)) or 'none'}")
     hosts: dict[str, str] = {}
-    conf: dict = {"policy": {}, "observability": {}, "operators": {}, "backup": {}, "autonomy": {}, "promote": {}, "declared": False}
+    conf: dict = {"policy": {}, "observability": {}, "operators": {}, "backup": {}, "autonomy": {}, "promote": {}, "declared": False, "cluster": {}}
     for e in ENVS:
         c = envs[e] if envs[e] is not None else {}
         if not isinstance(c, dict):
@@ -773,6 +783,11 @@ def validate_environments(doc: dict) -> tuple[dict, dict]:
             hosts[e] = c["host"]
         if c.get("url") is not None and not isinstance(c["url"], str):
             fail(f"environments.{e}.url must be a string")
+        if "cluster" in c:
+            v = c["cluster"]
+            if not isinstance(v, str) or len(v) > 40 or not DNS_LABEL.match(v):
+                fail(f"environments.{e}.cluster: '{v}' must be a lowercase DNS label of at most 40 characters")
+            conf["cluster"][e] = v
         v = c.get("policy")
         if v is None:
             conf["policy"][e] = "Enforce" if e == "prod" else "Audit"
@@ -794,6 +809,11 @@ def validate_environments(doc: dict) -> tuple[dict, dict]:
         conf["declared"] = conf["declared"] or "autonomy" in c
         if "promote" in c:
             conf["promote"][e] = c["promote"]
+    if conf["cluster"]:
+        other = next(e for e in ENVS if e in conf["cluster"])
+        for e in ENVS:
+            if e not in conf["cluster"]:
+                fail(f"environments.{e}.cluster is required once another environment sets one (environments.{other}.cluster: {conf['cluster'][other]})")
     return hosts, conf
 
 
@@ -1657,7 +1677,7 @@ def check_cron(where: str, value) -> None:
         fail(f"{where}.schedule '{value}' is not a five-field cron expression (minute hour day-of-month month day-of-week, in UTC)")
 
 
-def check_backup(where: str, env: str, backup, resources: dict, comps: list[dict]) -> dict:
+def check_backup(where: str, env: str, backup, resources: dict) -> dict:
     """One `backup` (design.md, Render errors): returns {to, schedule, retention} with the defaults filled."""
     if not isinstance(backup, dict):
         fail(f"{where} must be a mapping with to, schedule and retention")
@@ -1670,8 +1690,7 @@ def check_backup(where: str, env: str, backup, resources: dict, comps: list[dict
     buckets = [n for n, rc in resources.items() if rc["type"] == "bucket"]
     if not isinstance(to, str) or to not in buckets:
         fail(f"{where}.to: '{to}' is not a bucket resource of the system (buckets: {names_list(buckets)})")
-    if not any(env in s.get("environments", []) and to in (s.get("uses") or []) for s in comps):
-        fail(f"{where}.to: the bucket {to} has no resource instance in {env} (a component that runs in {env} must use it)")
+    # spec 139: a backup target has its instance in {env} without a using component (backup_buckets)
     target = resources[to]["envs"][env]
     if target["external"] and not target.get("s3"):
         fail(f"{where}.to: the external bucket {to} needs remote.s3 (endpoint, bucket, region, forcePathStyle) in {env}: "
@@ -1684,20 +1703,20 @@ def check_backup(where: str, env: str, backup, resources: dict, comps: list[dict
     return {"to": to, "schedule": schedule, "retention": retention}
 
 
-def validate_backups(doc: dict, env_conf: dict, resources: dict, comps: list[dict]) -> dict:
+def validate_backups(doc: dict, env_conf: dict, resources: dict) -> dict:
     """Checks every backup, environments first, then each database with its instances in ENVS order; returns {env: backup} of the
     environments and sets `backup` in the database instances' effective values."""
     out = {}
     for e in ENVS:
         if e in env_conf["backup"]:
-            out[e] = check_backup(f"environments.{e}.backup", e, env_conf["backup"][e], resources, comps)
+            out[e] = check_backup(f"environments.{e}.backup", e, env_conf["backup"][e], resources)
     for r, rc in resources.items():
         if rc["type"] != "database":
             continue
         inst = ((doc.get("resources") or {}).get(r) or {}).get("instances") or {}
         for e in ENVS:
             if "backup" in (inst.get(e) or {}):
-                rc["envs"][e]["backup"] = check_backup(f"resources.{r}.instances.{e}.backup", e, inst[e]["backup"], resources, comps)
+                rc["envs"][e]["backup"] = check_backup(f"resources.{r}.instances.{e}.backup", e, inst[e]["backup"], resources)
     return out
 
 
@@ -1741,14 +1760,14 @@ def _load_system(app_dir: Path) -> dict:
     check_resource_clashes(d, resources, comps_doc, comps, events)
     validate_uses(comps, resources, events)
     validate_scaling(comps, comps_doc, doc.get("apis") or {}, resources, events)
-    backups = validate_backups(doc, env_conf, resources, comps)
+    backups = validate_backups(doc, env_conf, resources)
     registries = doc.get("registries") or []
     if not isinstance(registries, list):
         fail("registries must be a list of image prefixes, e.g. [ghcr.io/acme/]")
     services = [{**c, "uses": effective_uses(c, resources, events)} for c in comps if c["type"] != "library"]
     cfg = {"gateway": doc.get("gateway"), "secretStore": doc.get("secretStore"), "hosts": hosts, "registries": [str(r) for r in registries],
            "policy": env_conf["policy"], "observability": env_conf["observability"], "operators": env_conf["operators"],
-           "backup": backups, "resources": resources, "events": events}
+           "backup": backups, "resources": resources, "events": events, "cluster": env_conf["cluster"]}
     cfg["autoscaling"] = {e: "keda" if any(s["_eff"][e]["scale"]["trigger"] in ("consumes", "cache") for s in services if "external" not in s
                                           and e in s["environments"] and s["_eff"][e].get("scale")) else None for e in ENVS}
     declared = "autonomy" in doc or env_conf["declared"] or any("autonomy_max" in s["_eff"][e] for s in services for e in s["environments"])
@@ -1811,18 +1830,39 @@ def per_env(value, env: str, default):
     return value.get(env, default) if isinstance(value, dict) else (default if value is None else value)
 
 
+def uses_in(services: list[dict], env: str, name: str) -> bool:
+    """True when a component that runs in `env` uses resource `name`."""
+    return any(env in envs_of(s) and name in (s.get("uses") or []) for s in services)
+
+
+def backup_buckets(services: list[dict], cfg: dict, env: str) -> set[str]:
+    """The buckets that are a backup target in `env` (spec 139): the `to` of the environment's backup, and of the backup of each database
+    instance that exists in `env` (a running component uses the database). Such a bucket has its instance in `env` without a using
+    component; its credentials go only to the backup machinery."""
+    out = {cfg["backup"][env]["to"]} if env in (cfg.get("backup") or {}) else set()
+    for r, rc in cfg["resources"].items():
+        backup = rc["envs"][env].get("backup") if rc["type"] == "database" else None
+        if backup and uses_in(services, env, r):
+            out.add(backup["to"])
+    return out
+
+
 def addons_in(services: list[dict], env: str, cfg: dict) -> list[str]:
     names = {a for s in services if env in envs_of(s) for a in s.get("uses") or [] if not cfg["resources"][a]["envs"][env]["external"]}
+    for b in backup_buckets(services, cfg, env):     # spec 139: a backup target without a using component
+        if not cfg["resources"][b]["envs"][env]["external"] or not secret_owners(services, env, b):
+            names.add(b)                             # an external one holds only its ExternalSecret there
     if env in cfg["observability"] and any(env in envs_of(s) for s in services):
         names.add("observability")
     return sorted(names)
 
 
 def resource_instances(system: dict) -> list[tuple[str, str, str, bool]]:
-    """(name, env, type, external) for each used resource instance, in resource order then ENVS order."""
-    services, resources = system["services"], system["cfg"]["resources"]
-    return [(r, e, rc["type"], rc["envs"][e]["external"]) for r, rc in resources.items() for e in ENVS
-            if any(e in envs_of(s) and r in (s.get("uses") or []) for s in services)]
+    """(name, env, type, external) for each resource instance (used, or a backup target: spec 139), in resource order then ENVS order."""
+    services, cfg = system["services"], system["cfg"]
+    targets = {e: backup_buckets(services, cfg, e) for e in ENVS}
+    return [(r, e, rc["type"], rc["envs"][e]["external"]) for r, rc in cfg["resources"].items() for e in ENVS
+            if uses_in(services, e, r) or r in targets[e]]
 
 
 def allowed_registries(services: list[dict], cfg: dict, env: str) -> list[str]:
@@ -1830,6 +1870,7 @@ def allowed_registries(services: list[dict], cfg: dict, env: str) -> list[str]:
     prefixes = {s["image"].rsplit("/", 1)[0] + "/" for s in services}
     if env in cfg["observability"]:
         prefixes.add(ADDONS["observability"]["image"].split("/", 1)[0] + "/")
+        prefixes.add(CREDENTIALS_IMAGE.split("@")[0])
     prefixes |= set(cfg["registries"])
     return sorted(prefixes)
 
@@ -2079,29 +2120,41 @@ def external_secrets(app: str, env: str, services: list[dict], cfg: dict) -> dic
     """{component: {file name: ExternalSecret}} for the external resource instances of `env`.
 
     One ExternalSecret `<system>-<name>-app` per instance, in the overlay of the alphabetically first running component that uses it."""
-    store = cfg.get("secretStore") or DEFAULT_STORE
     out: dict[str, dict[str, dict]] = {}
     for name, rc in cfg["resources"].items():
         conf = rc["envs"][env]
         if not conf["external"] or rc["type"] == "broker":      # a broker's ExternalSecrets are per component (spec 119)
             continue
-        users = sorted(s["name"] for s in services if env in envs_of(s) and "external" not in s and name in (s.get("uses") or []))
+        users = secret_owners(services, env, name)
         if not users:
-            continue
-        secret = f"{app}-{name}-app"
-        doc = {"apiVersion": ESO_API, "kind": "ExternalSecret",
-               "metadata": {"name": secret, "labels": {"app.kubernetes.io/name": name, "app.kubernetes.io/part-of": app,
-                                                       "app.kubernetes.io/managed-by": "gitops-app"}},
-               "spec": {"refreshInterval": conf["refreshInterval"],
-                        "secretStoreRef": {"name": store["name"], "kind": store.get("kind", "ClusterSecretStore")},
-                        "target": {"name": secret, "creationPolicy": "Orphan", "deletionPolicy": "Retain"},
-                        "data": [{"secretKey": k, "remoteRef": {"key": conf["store_key"], "property": k}}
-                                 for k in TYPES[rc["type"]]["keys"]]}}
-        if is_backup_target(cfg, env, name):       # Velero's store reads the Secret by these labels (AC-117.17)
-            doc["spec"]["target"]["template"] = {"engineVersion": "v2", "mergePolicy": "Merge",
-                                                 "metadata": {"labels": backup_target_labels(app, name)}}
-        out.setdefault(users[0], {})[f"externalsecret-{secret}.yaml"] = doc
+            continue                # a backup-only bucket's ExternalSecret is in its addon directory (spec 139)
+        out.setdefault(users[0], {})[f"externalsecret-{app}-{name}-app.yaml"] = external_secret_doc(app, env, name, cfg)
     return out
+
+
+def secret_owners(services: list[dict], env: str, name: str) -> list[str]:
+    """The running, non-external components that use resource `name` in `env`, sorted: the first holds its ExternalSecret."""
+    return sorted(s["name"] for s in services if env in envs_of(s) and "external" not in s and name in (s.get("uses") or []))
+
+
+def external_secret_doc(app: str, env: str, name: str, cfg: dict) -> dict:
+    """The ExternalSecret `<system>-<name>-app` of the external resource instance `name` in `env`."""
+    store = cfg.get("secretStore") or DEFAULT_STORE
+    rc = cfg["resources"][name]
+    conf = rc["envs"][env]
+    secret = f"{app}-{name}-app"
+    doc = {"apiVersion": ESO_API, "kind": "ExternalSecret",
+           "metadata": {"name": secret, "labels": {"app.kubernetes.io/name": name, "app.kubernetes.io/part-of": app,
+                                                   "app.kubernetes.io/managed-by": "gitops-app"}},
+           "spec": {"refreshInterval": conf["refreshInterval"],
+                    "secretStoreRef": {"name": store["name"], "kind": store.get("kind", "ClusterSecretStore")},
+                    "target": {"name": secret, "creationPolicy": "Orphan", "deletionPolicy": "Retain"},
+                    "data": [{"secretKey": k, "remoteRef": {"key": conf["store_key"], "property": k}}
+                             for k in TYPES[rc["type"]]["keys"]]}}
+    if is_backup_target(cfg, env, name):       # Velero's store reads the Secret by these labels (AC-117.17)
+        doc["spec"]["target"]["template"] = {"engineVersion": "v2", "mergePolicy": "Merge",
+                                             "metadata": {"labels": backup_target_labels(app, name)}}
+    return doc
 
 
 def broker_secrets(app: str, env: str, services: list[dict], cfg: dict) -> dict[str, dict[str, dict]]:
@@ -2131,6 +2184,7 @@ def broker_secrets(app: str, env: str, services: list[dict], cfg: dict) -> dict[
 
 
 BARMAN_PLUGIN = "barman-cloud.cloudnative-pg.io"
+ARCHIVE_TIMEOUT = "5min"     # backed-up databases: the longest time a committed change waits to reach the archive (#417)
 VELERO_EXCLUDED = ["clusters.postgresql.cnpg.io", "backups.postgresql.cnpg.io", "scheduledbackups.postgresql.cnpg.io", "objectstores.barmancloud.cnpg.io"]
 PRESERVED_FIELDS = {"annotations": ["argocd.argoproj.io/skip-reconcile"]}
 SERVER_TIME = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$")
@@ -2261,6 +2315,9 @@ def database_cluster(app: str, name: str, env: str, conf: dict, cluster: str | N
         server = archive or (archives[-1]["server"] if archives else None)      # one Barman server per major (change it with imageName)
         if server and server != (cluster or base):      # spec 121 (changed after review): a switched generation has its own `archive`
             params["serverName"] = server
+        # the restore point objective, in git: a WAL segment is archived at least every ARCHIVE_TIMEOUT, so every change older
+        # than that can be restored (CloudNativePG's default, made explicit; #417)
+        spec["postgresql"] = {"parameters": {"archive_timeout": ARCHIVE_TIMEOUT}}
         spec["plugins"] = [{"name": BARMAN_PLUGIN, "isWALArchiver": True, "parameters": params}]
     return {
         "apiVersion": "postgresql.cnpg.io/v1", "kind": "Cluster",
@@ -2269,11 +2326,170 @@ def database_cluster(app: str, name: str, env: str, conf: dict, cluster: str | N
     }
 
 
-def bucket_files(app: str, name: str, env: str, conf: dict, target: bool = False) -> dict[str, dict | str]:
+BUCKET_WAIT_SECONDS = 600     # #507: the longest time the bucket wait holds the ScheduledBackup back; then it is created anyway
+BUCKET_WAIT_SCRIPT = r'''# The bucket wait (#507): exits 0 once the backup bucket answers a signed HeadBucket with 200, so the ScheduledBackup (next
+# sync wave) takes its immediate base backup only when it can succeed. After BUCKET_WAIT_SECONDS it exits 0 anyway: the backup then
+# runs as before, and `/system:status` reports it when it fails. Standard library only; no credential is ever printed.
+import datetime
+import hashlib
+import hmac
+import os
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+EMPTY = hashlib.sha256(b"").hexdigest()
+
+
+def _hmac(key, text):
+    return hmac.new(key, text.encode(), hashlib.sha256).digest()
+
+
+def authorization(method, url, headers, region, service, key_id, secret):
+    """AWS Signature Version 4 of a request without a body; `headers` (lowercase names) holds host and x-amz-date."""
+    u = urllib.parse.urlsplit(url)
+    names = sorted(headers)
+    signed = ";".join(names)
+    canonical = "\n".join([method, urllib.parse.quote(u.path or "/", safe="/~"), u.query,
+                           *("%s:%s" % (n, headers[n].strip()) for n in names), "", signed, EMPTY])
+    amz_date = headers["x-amz-date"]
+    scope = "%s/%s/%s/aws4_request" % (amz_date[:8], region, service)
+    to_sign = "\n".join(["AWS4-HMAC-SHA256", amz_date, scope, hashlib.sha256(canonical.encode()).hexdigest()])
+    key = _hmac(_hmac(_hmac(_hmac(("AWS4" + secret).encode(), amz_date[:8]), region), service), "aws4_request")
+    signature = hmac.new(key, to_sign.encode(), hashlib.sha256).hexdigest()
+    return "AWS4-HMAC-SHA256 Credential=%s/%s, SignedHeaders=%s, Signature=%s" % (key_id, scope, signed, signature)
+
+
+def head_bucket(endpoint, bucket, region, key_id, secret):
+    """None when the bucket answers 200, else why not."""
+    url = endpoint.rstrip("/") + "/" + bucket
+    now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    headers = {"host": urllib.parse.urlsplit(url).netloc, "x-amz-content-sha256": EMPTY, "x-amz-date": now}
+    request = urllib.request.Request(url, method="HEAD")
+    for name in ("x-amz-content-sha256", "x-amz-date"):
+        request.add_header(name, headers[name])
+    request.add_header("Authorization", authorization("HEAD", url, headers, region, "s3", key_id, secret))
+    try:
+        with urllib.request.urlopen(request, timeout=10) as response:
+            return None if response.status == 200 else "HTTP %d" % response.status
+    except urllib.error.HTTPError as error:
+        return "HTTP %d" % error.code
+    except (urllib.error.URLError, OSError) as error:
+        return str(getattr(error, "reason", error))
+
+
+def main():
+    env = os.environ
+    bucket = env["BUCKET_NAME"]
+    deadline = time.time() + float(env.get("BUCKET_WAIT_SECONDS", "600"))
+    last = None
+    while True:
+        why = head_bucket(env["BUCKET_ENDPOINT"], bucket, env["BUCKET_REGION"], env["AWS_ACCESS_KEY_ID"], env["AWS_SECRET_ACCESS_KEY"])
+        if why is None:
+            print("bucket %s answers" % bucket, flush=True)
+            return 0
+        if why != last:
+            print("waiting for bucket %s: %s" % (bucket, why), flush=True)
+            last = why
+        if time.time() >= deadline:
+            print("bucket %s still does not answer (%s); going on without it" % (bucket, why), flush=True)
+            return 0
+        time.sleep(float(env.get("BUCKET_WAIT_INTERVAL", "5")))
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+'''
+
+
+def bucket_wait_job(base: str, bucket: str, endpoint: str, secret: str, labels: dict) -> dict:
+    """The Sync hook (wave 1) of a database backed up to an in-cluster bucket (#507): it waits until the bucket answers with the
+    ObjectStore's endpoint and credentials, so the ScheduledBackup (wave 2) and its immediate Backup come only then. Its pod starts
+    once the bucket's credentials Secret exists. No credential value is rendered."""
+    keys = [("BUCKET_REGION", "region"), ("AWS_ACCESS_KEY_ID", "accessKeyId"), ("AWS_SECRET_ACCESS_KEY", "secretAccessKey")]  # pragma: allowlist secret
+    env = [{"name": "PYTHONDONTWRITEBYTECODE", "value": "1"}, {"name": "BUCKET_ENDPOINT", "value": endpoint},
+           {"name": "BUCKET_NAME", "value": bucket}, {"name": "BUCKET_WAIT_SECONDS", "value": str(BUCKET_WAIT_SECONDS)},
+           *({"name": n, "valueFrom": {"secretKeyRef": {"name": secret, "key": k}}} for n, k in keys)]
+    return wait_job(base, "bucket-wait", BUCKET_WAIT_SCRIPT, env, labels, {"argocd.argoproj.io/hook": "Sync", "argocd.argoproj.io/sync-wave": "1"})
+
+
+PLUGIN_WAIT_SECONDS = 600     # #864: the longest time the plugin wait holds a backed-up database's change back; then it goes on anyway
+PLUGIN_WAIT_SCRIPT = r'''# The plugin wait (#864): exits 0 once the Barman Cloud plugin's Service accepts a connection (it has a ready pod), so the
+# database's WAL archiving through the plugin (the Cluster, in the Sync phase) is applied only then. The plugin is installed by the
+# operators application, which Argo CD syncs on its own: without the wait the first backup PR set archiving before the plugin ran,
+# and the cluster restarted into "wal archive plugin is not available". After PLUGIN_WAIT_SECONDS it exits 0 anyway.
+import os
+import socket
+import sys
+import time
+
+
+def main():
+    env = os.environ
+    host, port = env["PLUGIN_HOST"], int(env["PLUGIN_PORT"])
+    deadline = time.time() + float(env.get("PLUGIN_WAIT_SECONDS", "600"))
+    last = None
+    while True:
+        try:
+            socket.create_connection((host, port), timeout=5).close()
+            print("backup plugin %s:%d answers" % (host, port), flush=True)
+            return 0
+        except OSError as e:
+            why = type(e).__name__
+        if why != last:
+            print("waiting for the backup plugin %s:%d to start: %s" % (host, port, why), flush=True)
+            last = why
+        if time.time() >= deadline:
+            print("backup plugin %s:%d still does not answer (%s); going on without it" % (host, port, why), flush=True)
+            return 0
+        time.sleep(float(env.get("PLUGIN_WAIT_INTERVAL", "5")))
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+'''
+
+
+def plugin_wait_job(base: str, labels: dict) -> dict:
+    """The PreSync hook of a backed-up database (#864): it waits until the Barman Cloud plugin answers (the chart's fixed Service
+    `service`, not named after the release, #885), so the Cluster that archives through the plugin is applied only once the plugin runs."""
+    op = OPERATORS["plugin-barman-cloud"]
+    env = [{"name": "PYTHONDONTWRITEBYTECODE", "value": "1"}, {"name": "PLUGIN_HOST", "value": f"{op['service']}.{op['namespace']}.svc"},
+           {"name": "PLUGIN_PORT", "value": str(op["service_port"])}, {"name": "PLUGIN_WAIT_SECONDS", "value": str(PLUGIN_WAIT_SECONDS)}]
+    return wait_job(base, "plugin-wait", PLUGIN_WAIT_SCRIPT, env, labels, {"argocd.argoproj.io/hook": "PreSync"})
+
+
+def wait_job(base: str, what: str, script: str, env: list[dict], labels: dict, hook: dict) -> dict:
+    """A hook Job that runs `script` (stdlib python) with `env`: the bucket wait (#507) and the plugin wait (#864)."""
+    kept = {k: v for k, v in labels.items() if k in ("app.kubernetes.io/part-of", "app.kubernetes.io/managed-by")}
+    return {
+        "apiVersion": "batch/v1", "kind": "Job",
+        "metadata": {"name": f"{base[:50].rstrip('-')}-{what}", "labels": dict(labels),
+                     # no HookSucceeded (#1010): Argo CD then waited for the foreground deletion of the finished Job and its pod, minutes
+                     # on a first sync; the TTL controller removes it in the background, BeforeHookCreation clears a leftover at the next sync
+                     "annotations": {**hook, "argocd.argoproj.io/hook-delete-policy": "BeforeHookCreation"}},
+        "spec": {"backoffLimit": 1, "activeDeadlineSeconds": 900, "ttlSecondsAfterFinished": 300,
+                 # the pod must not match the database's selectors (app.kubernetes.io/name): its own name, part-of and managed-by
+                 "template": {"metadata": {"labels": {"app.kubernetes.io/name": f"{base}-{what}", **kept,
+                                                      "app.kubernetes.io/component": what}},
+                              "spec": {"automountServiceAccountToken": False, "restartPolicy": "Never",
+                                       "securityContext": {"runAsNonRoot": True, "runAsUser": 65534, "runAsGroup": 65534,
+                                                           "seccompProfile": {"type": "RuntimeDefault"}},
+                                       "containers": [{"name": what, "image": CREDENTIALS_IMAGE,
+                                                       "command": ["python3", "-c", Literal(script)], "env": env,
+                                                       "resources": {"requests": {"cpu": "10m", "memory": "32Mi"}, "limits": {"memory": "64Mi"}},
+                                                       "securityContext": {"runAsNonRoot": True, "runAsUser": 65534, "allowPrivilegeEscalation": False,
+                                                                           "readOnlyRootFilesystem": True, "capabilities": {"drop": ["ALL"]}}}]}}}}
+
+
+def bucket_files(app: str, name: str, env: str, conf: dict, target: bool = False, webhook: bool = False) -> dict[str, dict | str]:
     """The in-cluster bucket instance (ADR-059): its own SeaweedFS, a Bucket, an identity limited to it and a credentials Job.
 
     Argo CD never deletes any of it (`Delete=false`, `reclaimPolicy: Retain`). No credential value is rendered: the PreSync Job writes
-    the keys once to `<system>-<name>-app` (create if absent, otherwise keep); S3Credentials then reads that Secret (spec 128)."""
+    the keys once to `<system>-<name>-app` (create if absent, otherwise keep); S3Credentials then reads that Secret (spec 128).
+    `webhook` (#926): this repo installs the SeaweedFS operator, so the PreSync Job also waits for the operator's admission webhook."""
     n = f"{app}-{name}"
     labels = {"app.kubernetes.io/name": name, "app.kubernetes.io/part-of": app, "app.kubernetes.io/managed-by": "gitops-app"}
     keep = {"argocd.argoproj.io/sync-options": "Delete=false"}
@@ -2297,7 +2513,10 @@ def bucket_files(app: str, name: str, env: str, conf: dict, target: bool = False
             "apiVersion": seaweed_api, "kind": "Bucket", "metadata": meta(n),
             "spec": {"name": n, "clusterRef": {"name": n}, "reclaimPolicy": "Retain",
                      "versioning": "Enabled" if conf["versioning"] else "Suspended", "owner": n,
-                     "access": [{"user": n, "actions": ["Read", "Write", "List", "Tagging"]}]}},
+                     "access": [{"user": n, "actions": ["Read", "Write", "List", "Tagging"]}],
+                     # the bucket is this system's own: a database's WAL archiving may create it before the operator
+                     # reconciles this object, which would then refuse it as "already exists" and never grant the access
+                     "adoptExisting": True}},
         "identity.yaml": {"apiVersion": seaweed_api, "kind": "S3Identity", "metadata": meta(n), "spec": {"seaweedRef": {"name": n}}},
         "credentials.yaml": {
             "apiVersion": seaweed_api, "kind": "S3Credentials", "metadata": meta(n, "1"),
@@ -2311,13 +2530,31 @@ def bucket_files(app: str, name: str, env: str, conf: dict, target: bool = False
                          "generate": {"accessKeyId": 20, "secretAccessKey": 40},  # pragma: allowlist secret
                          "data": {"endpoint": f"http://{n}-filer.{ns}.svc:8333", "bucket": n, "region": "us-east-1", "forcePathStyle": "true"}}],
             "retire": {"externalSecrets": [f"{n}-app"], "generators": [f"{n}-access-key", f"{n}-secret-key"]}}
+    if webhook:
+        plan["webhook"] = seaweedfs_webhook()
     files.update(credentials_files(app, env, n, labels, plan))
     files["kustomization.yaml"] = {"apiVersion": "kustomize.config.k8s.io/v1beta1", "kind": "Kustomization", "resources": sorted(files)}
     return files
 
 
+WEBHOOK_WAIT_SECONDS = 600    # #926, #1004: the longest time a bucket's credentials Job waits for the SeaweedFS operator's webhook; the operator's
+                              # own install (its certgen PreSync Job) took 8 min in journey 27, and the Job's deadline grows with it
+WEBHOOK_SETTLE_SECONDS = 30   # #926: after the webhook first answers, the time the chart's PostSync job needs to patch its CA into the configuration
+
+
+def seaweedfs_webhook() -> dict:
+    """The `webhook` step of an in-cluster bucket's credentials plan (#926). The first bucket of a system installs the SeaweedFS operator
+    in the same rollout; the Seaweed object (Sync phase) then hit the operator's mutating webhook before it ran and before the chart's
+    certgen job patched its caBundle (x509), and Argo CD retried with backoff for ~14 min. The PreSync Job waits until the webhook
+    Service accepts a connection and, when it did not at once, for the CA patch; then the Seaweed is applied."""
+    op = OPERATORS["seaweedfs"]
+    return {"host": f"{op['release']}-webhook.{op['namespace']}.svc", "port": 443,
+            "seconds": WEBHOOK_WAIT_SECONDS, "settle": WEBHOOK_SETTLE_SECONDS}
+
+
 CREDENTIALS_SCRIPT = r'''# The credentials Job (spec 128): writes each generated credential once (create if absent, otherwise keep what exists),
-# retires the 5.4 ExternalSecrets and Password generators, and restarts a server that refuses the password of its Secret.
+# retires the 5.4 ExternalSecrets and Password generators, and restarts a server that refuses the password of its Secret. A plan
+# with `webhook` (#926) then waits for an operator's admission webhook, so the owner's objects are applied once it answers.
 # Standard library only. No value is ever printed.
 import base64
 import json
@@ -2687,12 +2924,43 @@ def verify_servers(plan):
         log("verified " + name)
 
 
+def wait_webhook(plan):
+    """#926: waits until the webhook Service accepts a connection; when it did not at once (the operator was just installed), also
+    `settle` seconds for its CA to be patched into the webhook configuration. After `seconds` it goes on anyway."""
+    hook = plan.get("webhook")
+    if not hook:
+        return
+    host, port = hook["host"], int(hook["port"])
+    deadline = time.time() + float(hook["seconds"])
+    waited, last = False, None
+    while True:
+        try:
+            socket.create_connection((host, port), timeout=5).close()
+            break
+        except OSError as error:
+            why = type(error).__name__
+        if why != last:
+            log("waiting for the operator webhook %s:%d to start: %s" % (host, port, why))
+            last = why
+        if time.time() >= deadline:
+            log("operator webhook %s:%d still does not answer (%s); going on without it" % (host, port, why))
+            return
+        waited = True
+        time.sleep(float(hook.get("interval", 5)))
+    if waited:
+        log("operator webhook %s:%d answers; waiting %s s for its CA" % (host, port, hook["settle"]))
+        time.sleep(float(hook["settle"]))
+    else:
+        log("operator webhook %s:%d answers" % (host, port))
+
+
 def main():
     with open(sys.argv[1]) as handle:
         plan = json.load(handle)
     retire(plan)
     write_secrets(plan)
     verify_servers(plan)
+    wait_webhook(plan)
 
 
 try:
@@ -2703,11 +2971,294 @@ except Fail as failure:
 '''
 
 
+LOG_TAILER_SCRIPT = r'''# The log tailer (spec 182): follows every running container of its namespace through pods/log and posts each line as an
+# OTLP/JSON log record to the collector in its own pod. Standard library only. Prints status lines, never log content.
+import http.client
+import json
+import os
+import queue
+import re
+import ssl
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime, timezone
+
+SA_DIR = os.environ.get("TAILER_SA_DIR", "/var/run/secrets/kubernetes.io/serviceaccount")
+API = os.environ.get("TAILER_API_URL") or "https://%s:%s" % (
+    os.environ.get("KUBERNETES_SERVICE_HOST", "kubernetes.default.svc"), os.environ.get("KUBERNETES_SERVICE_PORT", "443"))
+NAMESPACE = os.environ.get("TAILER_NAMESPACE", "")
+OWN_POD = os.environ.get("TAILER_POD", "")
+ENVIRONMENT = os.environ.get("TAILER_ENVIRONMENT", "")
+SYSTEM = os.environ.get("TAILER_SYSTEM", "")
+OTLP_URL = os.environ.get("TAILER_OTLP_URL") or "http://127.0.0.1:4318/v1/logs"
+POLL_SECONDS = float(os.environ.get("TAILER_POLL_SECONDS") or 5)
+FLUSH_SECONDS = float(os.environ.get("TAILER_FLUSH_SECONDS") or 1)
+BATCH = 500
+QUEUE_SIZE = 10000
+RECONNECT_SECONDS = 2
+LOOKBACK_SECONDS = 60
+SEVERITY = {"trace": 1, "debug": 5, "info": 9, "warn": 13, "warning": 13, "error": 17, "fatal": 21, "critical": 21, "panic": 21}
+TRACE_ID = re.compile(r"^[0-9a-fA-F]{32}$")
+SPAN_ID = re.compile(r"^[0-9a-fA-F]{16}$")
+STAMP = re.compile(r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d+))?(Z|[+-]\d\d:\d\d)$")
+
+QUEUE = queue.Queue(QUEUE_SIZE)
+DROPPED = [0]
+STARTED = time.time()
+
+
+def status(message):
+    print("log-tailer: " + message, file=sys.stderr, flush=True)
+
+
+def to_nanos(stamp):
+    """RFC3339(Nano) text to integer nanoseconds since the epoch, or None."""
+    found = STAMP.match(stamp or "")
+    if not found:
+        return None
+    base, fraction, zone = found.groups()
+    when = datetime.strptime(base, "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc)
+    seconds = int(when.timestamp())
+    if zone != "Z":
+        offset = (int(zone[1:3]) * 3600 + int(zone[4:6]) * 60) * (1 if zone[0] == "+" else -1)
+        seconds -= offset
+    return seconds * 1000000000 + int(((fraction or "") + "000000000")[:9])
+
+
+def rfc3339(seconds):
+    return datetime.fromtimestamp(seconds, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def to_record(line, ts):
+    """One log line (the text after the kubelet timestamp) and its RFC3339Nano timestamp to an OTLP logRecord."""
+    record = {"timeUnixNano": str(to_nanos(ts) or int(time.time() * 1000000000)),
+              "observedTimeUnixNano": str(int(time.time() * 1000000000)), "body": {"stringValue": line}}
+    if not line.lstrip().startswith("{"):
+        return record
+    try:
+        data = json.loads(line)
+    except ValueError:
+        return record
+    if not isinstance(data, dict):
+        return record
+    level = data.get("level")
+    if isinstance(level, str):
+        record["severityText"] = level.upper()
+        record["severityNumber"] = SEVERITY.get(level.lower(), 0)
+    trace = data.get("trace_id")
+    if isinstance(trace, str) and TRACE_ID.match(trace) and int(trace, 16) != 0:
+        record["traceId"] = trace.lower()
+        span = data.get("span_id")
+        if isinstance(span, str) and SPAN_ID.match(span) and int(span, 16) != 0:
+            record["spanId"] = span.lower()
+    return record
+
+
+def workload(pod):
+    """The name of the workload a pod belongs to: its controller (a Deployment for a ReplicaSet), else its name label, else the pod."""
+    meta = pod.get("metadata") or {}
+    labels = meta.get("labels") or {}
+    for owner in meta.get("ownerReferences") or []:
+        if owner.get("controller"):
+            name = owner.get("name") or ""
+            suffix = "-" + (labels.get("pod-template-hash") or "")
+            if owner.get("kind") == "ReplicaSet" and len(suffix) > 1 and name.endswith(suffix) and len(name) > len(suffix):
+                return name[:-len(suffix)]
+            if name:
+                return name
+    return labels.get("app.kubernetes.io/name") or meta.get("name") or ""
+
+
+def token():
+    with open(os.path.join(SA_DIR, "token")) as handle:
+        return handle.read().strip()
+
+
+def context():
+    if API.startswith("https://"):
+        return ssl.create_default_context(cafile=os.path.join(SA_DIR, "ca.crt"))
+    return None
+
+
+def api_open(path, timeout):
+    request = urllib.request.Request(API + path)
+    request.add_header("Authorization", "Bearer " + token())
+    request.add_header("Accept", "application/json")
+    return urllib.request.urlopen(request, timeout=timeout, context=context())
+
+
+def enqueue(item):
+    while True:
+        try:
+            QUEUE.put_nowait(item)
+            return
+        except queue.Full:
+            try:
+                QUEUE.get_nowait()
+                DROPPED[0] += 1
+                if DROPPED[0] % 1000 == 1:
+                    status("queue full, %d records dropped so far" % DROPPED[0])
+            except queue.Empty:
+                pass
+
+
+def follow(key, pod_name, container, resource, since, stop):
+    """Streams one container until `stop` is set; reconnects from the last timestamp, dropping lines at or before it."""
+    last_nanos, last_text = None, None
+    first = True
+    while not stop.is_set():
+        start = since if last_text is None else last_text
+        path = "/api/v1/namespaces/%s/pods/%s/log?container=%s&follow=true&timestamps=true&sinceTime=%s" % (
+            NAMESPACE, pod_name, container, start)
+        try:
+            with api_open(path, 90) as response:
+                for raw in response:
+                    if stop.is_set():
+                        break
+                    text = raw.decode("utf-8", "replace").rstrip("\r\n")
+                    stamp, _, body = text.partition(" ")
+                    nanos = to_nanos(stamp)
+                    if nanos is None:
+                        continue
+                    if last_nanos is not None and nanos <= last_nanos:
+                        continue
+                    last_nanos, last_text = nanos, stamp
+                    enqueue((pod_name, container, resource, to_record(body, stamp)))
+        except (urllib.error.URLError, OSError, http.client.HTTPException, ValueError) as error:
+            if first:
+                status("following %s/%s: %s" % (pod_name, container, type(error).__name__))
+        first = False
+        stop.wait(RECONNECT_SECONDS)
+
+
+def attributes(pod, container):
+    meta = pod["metadata"]
+    pairs = [("service.name", workload(pod)), ("k8s.namespace.name", NAMESPACE), ("k8s.pod.name", meta.get("name", "")),
+             ("k8s.container.name", container), ("deployment.environment", ENVIRONMENT), ("service.namespace", SYSTEM)]
+    return [{"key": key, "value": {"stringValue": value}} for key, value in pairs]
+
+
+def wanted(pods):
+    """{(uid, container, restartCount): (pod, container, startedAt)} for the running containers of the pods to collect."""
+    found = {}
+    for pod in pods:
+        meta = pod.get("metadata") or {}
+        if (meta.get("labels") or {}).get("app.kubernetes.io/name") == "otel-collector" or meta.get("name") == OWN_POD:
+            continue
+        for state in (pod.get("status") or {}).get("containerStatuses") or []:
+            running = (state.get("state") or {}).get("running")
+            if running is not None:
+                found[(meta.get("uid"), state.get("name"), state.get("restartCount", 0))] = (pod, state["name"], running.get("startedAt"))
+    return found
+
+
+def since_for(started_at):
+    began = to_nanos(started_at)
+    if began is None:
+        return rfc3339(STARTED - LOOKBACK_SECONDS)
+    if began / 1e9 > STARTED:
+        return started_at
+    return started_at if began / 1e9 >= STARTED - LOOKBACK_SECONDS else rfc3339(STARTED - LOOKBACK_SECONDS)
+
+
+def poll(followers):
+    try:
+        with api_open("/api/v1/namespaces/%s/pods" % NAMESPACE, 30) as response:
+            pods = json.loads(response.read()).get("items") or []
+    except urllib.error.HTTPError as error:
+        status("listing pods: status %d" % error.code)
+        return
+    except (urllib.error.URLError, OSError, http.client.HTTPException, ValueError) as error:
+        status("listing pods: %s" % type(error).__name__)
+        return
+    keys = wanted(pods)
+    for key in list(followers):
+        if key not in keys:
+            followers.pop(key)[0].set()
+    for key, (pod, container, started_at) in keys.items():
+        if key not in followers:
+            stop = threading.Event()
+            thread = threading.Thread(target=follow, daemon=True, args=(
+                key, pod["metadata"]["name"], container, attributes(pod, container), since_for(started_at), stop))
+            followers[key] = (stop, thread)
+            thread.start()
+
+
+def post(body):
+    for delay in (1, 2, 4, None):
+        failure = None
+        try:
+            request = urllib.request.Request(OTLP_URL, data=body, method="POST")
+            request.add_header("Content-Type", "application/json")
+            with urllib.request.urlopen(request, timeout=10) as response:
+                response.read()
+            return
+        except urllib.error.HTTPError as error:
+            failure = "status %d" % error.code
+        except (urllib.error.URLError, OSError, http.client.HTTPException) as error:
+            failure = type(error).__name__
+        if delay is None:
+            status("collector refused a batch (%s), batch dropped" % failure)
+            return
+        time.sleep(delay)
+
+
+def send(batch):
+    groups = {}
+    for pod_name, container, resource, record in batch:
+        groups.setdefault((pod_name, container), (resource, []))[1].append(record)
+    logs = [{"resource": {"attributes": resource}, "scopeLogs": [{"scope": {"name": "log-tailer"}, "logRecords": records}]}
+            for resource, records in groups.values()]
+    post(json.dumps({"resourceLogs": logs}).encode())
+
+
+def sender():
+    while True:
+        batch = []
+        deadline = time.time() + FLUSH_SECONDS
+        while len(batch) < BATCH:
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                break
+            try:
+                batch.append(QUEUE.get(timeout=remaining))
+            except queue.Empty:
+                break
+        if batch:
+            send(batch)
+
+
+def main():
+    status("following namespace %s" % NAMESPACE)
+    threading.Thread(target=sender, daemon=True).start()
+    followers = {}
+    while True:
+        try:
+            poll(followers)
+        except Exception as error:  # never exit on an error
+            status("poll failed: %s" % type(error).__name__)
+        time.sleep(POLL_SECONDS)
+
+
+if __name__ == "__main__":
+    main()
+'''
+
+
 def credentials_pod_labels(owner: str, labels: dict) -> dict:
     """The labels of a credentials Job's pod: part-of and managed-by of the owner, and its own name and component. None of the owner's
     selector labels (app, app.kubernetes.io/name), so no Service, Deployment or StatefulSet of the owner selects the Job's pod."""
     kept = {k: v for k, v in labels.items() if k in ("app.kubernetes.io/part-of", "app.kubernetes.io/managed-by")}
     return {"app.kubernetes.io/name": f"{owner}-credentials", **kept, "app.kubernetes.io/component": "credentials"}
+
+
+def credentials_deadline(plan: dict) -> int:
+    """The credentials Job's deadline: 300 s, or room for the plan's webhook wait and settle time plus writing the Secrets (#1004)."""
+    hook = plan.get("webhook")
+    return max(300, hook["seconds"] + hook["settle"] + 60) if hook else 300
 
 
 def credentials_files(app: str, env: str, owner: str, labels: dict, plan: dict) -> dict[str, dict]:
@@ -2750,7 +3301,7 @@ def credentials_files(app: str, env: str, owner: str, labels: dict, plan: dict) 
         "credentials-job.yaml": {
             "apiVersion": "batch/v1", "kind": "Job",
             "metadata": meta(f"{owner[:42].rstrip('-')}-credentials-{digest}", "1", "BeforeHookCreation,HookSucceeded"),
-            "spec": {"backoffLimit": 2, "activeDeadlineSeconds": 300, "ttlSecondsAfterFinished": 600,
+            "spec": {"backoffLimit": 2, "activeDeadlineSeconds": credentials_deadline(plan), "ttlSecondsAfterFinished": 600,
                      # the pod must not match any workload's selector (a Service would send it traffic): only these labels
                      "template": {"metadata": {"labels": credentials_pod_labels(owner, labels)},
                                   "spec": {"serviceAccountName": name, "automountServiceAccountToken": True, "restartPolicy": "Never",
@@ -2930,21 +3481,52 @@ def observability_files(app: str, env: str, conf: dict, services: list[dict]) ->
     }
     if conf.get("headersSecret"):
         container["envFrom"] = [{"secretRef": {"name": conf["headersSecret"]}}]
+    tailer: dict = {
+        "name": "log-tailer", "image": CREDENTIALS_IMAGE, "command": ["python3", "/tailer/tail.py"],
+        "env": [{"name": "PYTHONDONTWRITEBYTECODE", "value": "1"},
+                {"name": "TAILER_NAMESPACE", "valueFrom": {"fieldRef": {"fieldPath": "metadata.namespace"}}},
+                {"name": "TAILER_POD", "valueFrom": {"fieldRef": {"fieldPath": "metadata.name"}}},
+                {"name": "TAILER_ENVIRONMENT", "value": env}, {"name": "TAILER_SYSTEM", "value": app},
+                {"name": "TAILER_OTLP_URL", "value": "http://127.0.0.1:4318/v1/logs"}],
+        "resources": {"requests": {"cpu": "20m", "memory": "32Mi"}, "limits": {"memory": "128Mi"}},
+        "securityContext": {"runAsNonRoot": True, "runAsUser": 65534, "allowPrivilegeEscalation": False, "readOnlyRootFilesystem": True,
+                            "capabilities": {"drop": ["ALL"]}},
+        "volumeMounts": [{"name": "tailer", "mountPath": "/tailer", "readOnly": True},
+                         {"name": "sa-token", "mountPath": "/var/run/secrets/kubernetes.io/serviceaccount", "readOnly": True}],
+    }
+    volumes = [{"name": "conf", "configMap": {"name": "otel-collector"}},
+               {"name": "tailer", "configMap": {"name": "otel-collector-tailer"}},
+               {"name": "sa-token", "projected": {"sources": [
+                   {"serviceAccountToken": {"path": "token", "expirationSeconds": 3600}},
+                   {"configMap": {"name": "kube-root-ca.crt", "items": [{"key": "ca.crt", "path": "ca.crt"}]}},
+                   {"downwardAPI": {"items": [{"path": "namespace", "fieldRef": {"fieldPath": "metadata.namespace"}}]}}]}}]
     deploy = {
         "apiVersion": "apps/v1", "kind": "Deployment", "metadata": {"name": "otel-collector", "labels": labels},
         "spec": {"replicas": 1, "selector": {"matchLabels": {"app": "otel-collector"}},
                  "template": {"metadata": {"labels": {**labels, "app": "otel-collector"},
-                                           "annotations": {"checksum/config": hashlib.sha256(config.encode()).hexdigest()[:16]}},
-                              "spec": {"securityContext": {"runAsNonRoot": True, "seccompProfile": {"type": "RuntimeDefault"}},
-                                       "containers": [container], "volumes": [{"name": "conf", "configMap": {"name": "otel-collector"}}]}}},
+                                           "annotations": {"checksum/config": hashlib.sha256(config.encode()).hexdigest()[:16],
+                                                           "checksum/tailer": hashlib.sha256(LOG_TAILER_SCRIPT.encode()).hexdigest()[:16]}},
+                              "spec": {"serviceAccountName": "otel-collector", "automountServiceAccountToken": False,
+                                       "securityContext": {"runAsNonRoot": True, "seccompProfile": {"type": "RuntimeDefault"}},
+                                       "containers": [container, tailer], "volumes": volumes}}},
     }
+    meta = lambda name: {"name": name, "labels": dict(labels)}  # noqa: E731
     return {
         "configmap.yaml": {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "otel-collector", "labels": labels}, "data": {"config.yaml": config}},
         "collector.yaml": deploy,
+        "serviceaccount.yaml": {"apiVersion": "v1", "kind": "ServiceAccount", "metadata": meta("otel-collector"), "automountServiceAccountToken": False},
+        "role.yaml": {"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "Role", "metadata": meta("otel-collector-logs"),
+                      "rules": [{"apiGroups": [""], "resources": ["pods"], "verbs": ["get", "list", "watch"]},
+                                {"apiGroups": [""], "resources": ["pods/log"], "verbs": ["get"]}]},
+        "rolebinding.yaml": {"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "RoleBinding", "metadata": meta("otel-collector-logs"),
+                             "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": "otel-collector-logs"},
+                             "subjects": [{"kind": "ServiceAccount", "name": "otel-collector", "namespace": f"{app}-{env}"}]},
+        "tailer-configmap.yaml": {"apiVersion": "v1", "kind": "ConfigMap", "metadata": meta("otel-collector-tailer"),
+                                  "data": {"tail.py": Literal(LOG_TAILER_SCRIPT)}},
         "service.yaml": {"apiVersion": "v1", "kind": "Service", "metadata": {"name": "otel-collector", "labels": labels},
                          "spec": {"type": "ClusterIP", "selector": {"app": "otel-collector"},
                                   "ports": [{"name": "otlp-grpc", "port": 4317, "targetPort": "otlp-grpc"}, {"name": "otlp-http", "port": 4318, "targetPort": "otlp-http"}]}},
-        "kustomization.yaml": {"apiVersion": "kustomize.config.k8s.io/v1beta1", "kind": "Kustomization", "resources": ["configmap.yaml", "collector.yaml", "service.yaml"]},
+        "kustomization.yaml": {"apiVersion": "kustomize.config.k8s.io/v1beta1", "kind": "Kustomization", "resources": ["collector.yaml", "configmap.yaml", "role.yaml", "rolebinding.yaml", "service.yaml", "serviceaccount.yaml", "tailer-configmap.yaml"]},
     }
 
 
@@ -3041,8 +3623,12 @@ def addon_files(app: str, name: str, env: str, cfg: dict, services: list[dict], 
     if name == "observability":
         return observability_files(app, env, cfg["observability"][env], services)
     res = cfg["resources"][name]
+    if res["type"] == "bucket" and res["envs"][env]["external"]:     # a backup-only external bucket (spec 139): its credentials only
+        fname = f"externalsecret-{app}-{name}-app.yaml"
+        return {fname: external_secret_doc(app, env, name, cfg),
+                "kustomization.yaml": {"apiVersion": "kustomize.config.k8s.io/v1beta1", "kind": "Kustomization", "resources": [fname]}}
     if res["type"] == "bucket":
-        return bucket_files(app, name, env, res["envs"][env], is_backup_target(cfg, env, name))
+        return bucket_files(app, name, env, res["envs"][env], is_backup_target(cfg, env, name), webhook=env not in cfg["operators"])
     if res["type"] == "cache":
         return cache_files(app, name, env, res["envs"][env])
     if res["type"] == "broker":
@@ -3065,8 +3651,16 @@ def addon_files(app: str, name: str, env: str, cfg: dict, services: list[dict], 
                      "configuration": {"destinationPath": f"s3://{bucket}/databases", "endpointURL": endpoint,
                                        "s3Credentials": {k: {"name": secret, "key": k} for k in ("accessKeyId", "secretAccessKey", "region")},  # pragma: allowlist secret
                                        "wal": {"compression": "gzip"}, "data": {"compression": "gzip"}}}}
+        sched_meta: dict = {"name": base, "labels": dict(labels)}
+        if not cfg["resources"][backup["to"]]["envs"][env]["external"]:
+            # #507: CloudNativePG never retries the immediate Backup, so it must not run before the in-cluster bucket answers: a
+            # Sync hook waits for the bucket in wave 1, and the ScheduledBackup is created in wave 2, after it
+            files["bucket-wait-job.yaml"] = bucket_wait_job(base, bucket, endpoint, secret, labels)
+            sched_meta["annotations"] = {"argocd.argoproj.io/sync-wave": "2"}
+        if env not in cfg["operators"]:     # #864: this repo installs the plugin, so it knows its Service; the Cluster waits for it
+            files["plugin-wait-job.yaml"] = plugin_wait_job(base, labels)
         files["scheduledbackup.yaml"] = {
-            "apiVersion": "postgresql.cnpg.io/v1", "kind": "ScheduledBackup", "metadata": {"name": base, "labels": dict(labels)},
+            "apiVersion": "postgresql.cnpg.io/v1", "kind": "ScheduledBackup", "metadata": sched_meta,
             "spec": {"schedule": f"0 {backup['schedule']}", "immediate": True, "backupOwnerReference": "none", "cluster": {"name": active},
                      "method": "plugin", "pluginConfiguration": {"name": BARMAN_PLUGIN}}}
     files["kustomization.yaml"] = {"apiVersion": "kustomize.config.k8s.io/v1beta1", "kind": "Kustomization", "resources": sorted(files)}
@@ -3081,6 +3675,10 @@ def render_app(app_dir: Path, ans: dict) -> dict[Path, str]:
     server = ans.get("cluster_server", "https://kubernetes.default.svc")
     gitops_repo = f"https://github.com/{org}/{ans.get('project_name', app + '-gitops')}"
     out: dict[Path, str] = {}
+    split = bool(cfg["cluster"])
+    if split and server != "https://kubernetes.default.svc":
+        fail(f"environments.{ENVS[0]}.cluster needs cluster_server https://kubernetes.default.svc "
+             f"(each cluster's own Argo CD deploys in-cluster), not {server}")
 
     docs = []
     for env in ENVS:
@@ -3187,10 +3785,31 @@ def render_app(app_dir: Path, ans: dict) -> dict[Path, str]:
         for fname, doc in backup_files(app, env, cfg).items():
             out[app_dir / "backup" / env / fname] = dump(doc)
     out[app_dir / "applicationset.yaml"] = "---\n".join(dump(d) for d in docs)
+    root_meta: dict = {"name": f"{app}-root", "namespace": "argocd"}
+    if split:
+        root_meta["finalizers"] = ["resources-finalizer.argocd.argoproj.io"]
+        for env in ENVS:
+            part = []
+            for d in docs:
+                if d["metadata"]["name"].endswith(f"-{env}"):
+                    d = {**d, "spec": {**d["spec"], "syncPolicy": {"preserveResourcesOnDeletion": True}}}
+                    part.append(d)
+            out[app_dir / f"applicationset-{env}.yaml"] = "---\n".join(dump(d) for d in part)
+            out[ROOT / "bootstrap" / "environments" / f"{app}-{env}.yaml"] = dump({
+                "apiVersion": "argoproj.io/v1alpha1", "kind": "Application",
+                "metadata": {"name": f"{app}-{env}-root", "namespace": "argocd", "finalizers": ["resources-finalizer.argocd.argoproj.io"]},
+                "spec": {
+                    "project": "default",
+                    "source": {"repoURL": gitops_repo, "targetRevision": "main", "path": f"applications/{app}",
+                              "directory": {"include": f"applicationset-{env}.yaml"}},
+                    "destination": {"server": "https://kubernetes.default.svc", "namespace": "argocd"},
+                    "syncPolicy": {"automated": {"prune": True, "selfHeal": True}},
+                },
+            })
 
     out[ROOT / "bootstrap" / f"{app}-root.yaml"] = dump({
         "apiVersion": "argoproj.io/v1alpha1", "kind": "Application",
-        "metadata": {"name": f"{app}-root", "namespace": "argocd"},
+        "metadata": root_meta,
         "spec": {
             "project": "default",
             "source": {"repoURL": gitops_repo, "targetRevision": "main", "path": f"applications/{app}", "directory": {"include": "applicationset.yaml"}},
@@ -3329,14 +3948,18 @@ def lgtm_application(repo: str, server: str) -> dict:
     return {
         "apiVersion": "argoproj.io/v1alpha1", "kind": "Application",
         "metadata": {"name": "operator-lgtm", "namespace": "argocd",
-                     "labels": {"app.kubernetes.io/managed-by": "gitops-app", "app.kubernetes.io/component": "operator"}},
+                     "labels": {"app.kubernetes.io/managed-by": "gitops-app", "app.kubernetes.io/component": "operator"},
+                     # #508: like every operator application (#307), the diff compares what the server-side apply would write
+                     "annotations": {"argocd.argoproj.io/compare-options": "ServerSideDiff=true"}},
         "spec": {"project": "default", "source": {"repoURL": repo, "targetRevision": "main", "path": "operators/lgtm"},
                  "destination": {"server": server, "namespace": "observability"},
                  "syncPolicy": {"automated": {"prune": True, "selfHeal": True}, "syncOptions": ["CreateNamespace=true", "ServerSideApply=true"]}}}
 
 
 def lgtm_manifests() -> dict[str, dict]:
-    """deployment.yaml, service.yaml and kustomization.yaml of operators/lgtm/, as local-cluster.sh applies them (no dashboards, no route)."""
+    """deployment.yaml, service.yaml, route.yaml and kustomization.yaml of operators/lgtm/, as local-cluster.sh applies them (no
+    dashboards). The route is the same object cluster-up applies (name, namespace, Gateway), so both converge; without it a stack
+    turned on after cluster-up had no `grafana.localhost` (journey 2026-11-05)."""
     ports = [("grafana", 3000), ("otlp-grpc", 4317), ("otlp-http", 4318), ("prometheus", 9090)]
     return {
         "deployment.yaml": {
@@ -3349,7 +3972,18 @@ def lgtm_manifests() -> dict[str, dict]:
         "service.yaml": {
             "apiVersion": "v1", "kind": "Service", "metadata": {"name": "lgtm", "namespace": "observability"},
             "spec": {"selector": {"app": "lgtm"}, "ports": [{"name": n, "port": p, "targetPort": n} for n, p in ports]}},
-        "kustomization.yaml": {"apiVersion": "kustomize.config.k8s.io/v1beta1", "kind": "Kustomization", "resources": ["deployment.yaml", "service.yaml"]},
+        "route.yaml": {
+            "apiVersion": "gateway.networking.k8s.io/v1", "kind": "HTTPRoute", "metadata": {"name": "grafana", "namespace": "observability"},
+            # #508: every field the Gateway API CRD defaults is written out (parentRefs group/kind, the rule's PathPrefix `/` match,
+            # backendRefs group/kind/weight): the API server adds them, and Argo CD's client-side diff then saw the CRD's lists
+            # differ and kept the application OutOfSync
+            "spec": {"parentRefs": [{"group": "gateway.networking.k8s.io", "kind": "Gateway",
+                                     "name": DEFAULT_GATEWAY["name"], "namespace": DEFAULT_GATEWAY["namespace"]}],
+                     "hostnames": ["grafana.localhost"],
+                     "rules": [{"matches": [{"path": {"type": "PathPrefix", "value": "/"}}],
+                                "backendRefs": [{"group": "", "kind": "Service", "name": "lgtm", "port": 3000, "weight": 1}]}]}},
+        "kustomization.yaml": {"apiVersion": "kustomize.config.k8s.io/v1beta1", "kind": "Kustomization",
+                               "resources": ["deployment.yaml", "route.yaml", "service.yaml"]},
     }
 
 
