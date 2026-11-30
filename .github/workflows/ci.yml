@@ -41,7 +41,8 @@ jobs:
         if: github.event_name == 'pull_request'
         env:
           PR_BODY: ${{ github.event.pull_request.body }}
-          SERVICE_REPOS_READ_TOKEN: ${{ secrets.SERVICE_REPOS_READ_TOKEN }}
+          # the workflow's own token reads public component repos; private ones need the secret (journey 5)
+          SERVICE_REPOS_READ_TOKEN: ${{ secrets.SERVICE_REPOS_READ_TOKEN || github.token }}
         run: devbox run service-crds
       - run: devbox run quality
 
@@ -60,6 +61,25 @@ jobs:
       - run: devbox run upgrade-check
         env:
           BASE_REF: origin/${{ github.base_ref }}
+
+  contract-pins:
+    name: contract-pins (pinned copies of the shared rules match the plans, spec 110)
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
+    if: github.event_name == 'pull_request' || inputs.ref != ''
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          fetch-depth: 0
+      - uses: jetify-com/devbox-install-action@8c6a66ed6273138b1915457069de78cb52fe3bd7 # v0.15.0
+        if: runner.environment == 'github-hosted'   # self-hosted runner images ship devbox (docs/self-hosted-runners.md)
+        with:
+          enable-cache: true
+      - run: devbox run contract-pins
+        env:
+          BASE_REF: origin/${{ github.base_ref || 'main' }}
+          # the workflow's own token reads public component repos; private ones need the secret (journey 5)
+          SERVICE_REPOS_READ_TOKEN: ${{ secrets.SERVICE_REPOS_READ_TOKEN || github.token }}
 
   security:
     name: security (detect-secrets)
