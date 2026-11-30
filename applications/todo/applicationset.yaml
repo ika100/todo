@@ -66,7 +66,9 @@ metadata:
 spec:
   generators:
   - list:
-      elements: []
+      elements:
+      - name: todo-api
+      - name: todo-web
   template:
     metadata:
       name: '{{name}}-prod'
@@ -145,6 +147,42 @@ spec:
       destination:
         server: https://kubernetes.default.svc
         namespace: todo-staging
+      syncPolicy:
+        automated:
+          prune: false
+          selfHeal: true
+        syncOptions:
+        - CreateNamespace=true
+        retry:
+          limit: 10
+          backoff:
+            duration: 30s
+            factor: 2
+            maxDuration: 10m
+---
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: todo-addons-prod
+  namespace: argocd
+spec:
+  generators:
+  - list:
+      elements:
+      - name: cache
+      - name: postgres
+  template:
+    metadata:
+      name: addon-{{name}}-prod
+    spec:
+      project: default
+      source:
+        repoURL: https://github.com/ika100/todo
+        targetRevision: main
+        path: applications/todo/addons/prod/{{name}}
+      destination:
+        server: https://kubernetes.default.svc
+        namespace: todo-prod
       syncPolicy:
         automated:
           prune: false
