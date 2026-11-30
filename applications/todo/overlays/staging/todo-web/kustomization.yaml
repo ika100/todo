@@ -5,4 +5,4 @@ resources:
 - service.yaml
 images:
 - name: ghcr.io/ika100/todo-web
-  newTag: sha-c2189167fbd0bb8247639bb662462144d12305d4
+  newTag: sha-4d3f008d5d71ce1178dbc212875c86de1fcc196d
