@@ -11,13 +11,16 @@ secretStore:
   kind: ClusterSecretStore
 environments:
   dev:
+    cluster: local
     host: '{component}.{system}-dev.localhost'
     policy: 'off'
     operators: owner
   staging:
+    cluster: local
     policy: 'off'
     operators: owner
   prod:
+    cluster: home
     policy: 'off'
     operators: owner
 components:
