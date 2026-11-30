@@ -1,0 +1,8 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+- deployment.yaml
+- service.yaml
+images:
+- name: ghcr.io/ika100/todo-web
+  newTag: sha-017277304d90c2cd69cf08b6ada67c9dd95536ba
