@@ -1,4 +1,4 @@
 # Written by /component:new and /platform:update; read by /platform:doctor.
-platform: 5.31.0
+platform: 5.34.0
 shape: gitops-app
-ref: v5.31.0
+ref: v5.34.0
