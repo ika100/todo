@@ -9,7 +9,7 @@
 Sets `newTag` in applications/<app>/overlays/<env>/<component>/kustomization.yaml (and, for an external Helm component,
 the image tag in its application.yaml, spec 069). Only immutable tags are accepted
 (`sha-<40 hex>` from a build of main, or `sha-<7>` from one before spec 078, or a release `X.Y.Z`), only for a composed component, and only in an environment
-the component runs in (an instance in system.yaml); system.yaml is never changed. render.py keeps the pin on every re-render. The pin-dev workflow runs this for every merge to a
+the component runs in (an instance in system.yaml); system.yaml is never changed. render.py keeps the pin on every re-render, and a pin also rewrites the engine model (applications/<app>/engine/, spec 226). The pin-dev workflow runs this for every merge to a
 component's main. Staging is pinned by the pin-staging workflow after a green dev smoke (spec 093); prod only by
 `/instance:promote`.
 """
@@ -52,12 +52,22 @@ def main(argv: list[str]) -> int:
     doc = yaml.safe_load(path.read_text())
     old = doc["images"][0].get("newTag")
     doc["images"][0]["newTag"] = tag
+    before = path.read_text()
     path.write_text(yaml.safe_dump(doc, sort_keys=False))
-    if svc.get("external"):   # spec 069: an external chart carries the tag in its Application too; re-render it
-        import render
-        for p, content in render.render_app(app_dir, render.answers()).items():
-            if p.parent == path.parent and (not p.is_file() or p.read_text() != content):
-                p.write_text(content)
+    # spec 226 (AC-226.4): a pin re-renders; the engine model carries the new tag. An external chart carries it in its
+    # Application too (spec 069), so its overlay directory is written as well. No other file is touched.
+    import render
+    try:
+        rendered = render.render_app(app_dir, render.answers())
+    except render.RenderError as e:
+        path.write_text(before)
+        return fail(str(e))
+    engine = app_dir / "engine"
+    for p, content in rendered.items():
+        own = engine in p.parents or (svc.get("external") and p.parent == path.parent)
+        if own and (not p.is_file() or p.read_text() != content):
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(content)
     print(f"{name} in {env}: {old} -> {tag}")
     return 0
 

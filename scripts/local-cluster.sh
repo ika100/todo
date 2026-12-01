@@ -228,6 +228,7 @@ prepull_postgres() {   # #925: crictl pull in each node (keeps the registry dige
   if [ "$want" = auto ]; then
     want=0
     if [ "$with_cnpg" = 1 ] || [ -f operators/apps/cloudnative-pg.yaml ] || [ -f cluster/operators/cloudnative-pg.yaml ] ||
+       [ -f rendered/operators/cloudnative-pg.yaml ] || compgen -G 'rendered/*/operators/cloudnative-pg.yaml' >/dev/null ||
        grep -rqs 'ghcr\.io/cloudnative-pg/postgresql:' applications 2>/dev/null; then want=1; fi
   fi
   [ "$want" = 1 ] || return 0
